@@ -1,0 +1,99 @@
+name: Build MultiTouch4
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil SDK AML
+        run: |
+          git clone https://github.com/RusJJ/AndroidModLoader aml
+          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
+
+      - name: Tulis kode plugin
+        run: |
+          cat > aml/plugin.cpp <<'CPP'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+          #include <jni.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <string>
+
+          MYMOD(net.sgs.multitouch4, SGS MultiTouch4, 1.0, SugusHytam)
+
+          static FILE* logFile = NULL;
+          #define LOG(...) do { if(logFile) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while(0)
+
+          static void (*TouchEvent)(int, int, int, int) = NULL; // (aksi, jari, x, y)
+          enum { LEPAS = 1, TEKAN = 2, GESER = 3 };
+
+          // Versi 2 jari dari game: kita ganti supaya membaca sampai 4 jari langsung dari MotionEvent
+          static jboolean (*DuaOrig)(JNIEnv*, jobject, jint, jint, jint, jint, jint, jint, jobject) = NULL;
+          static jboolean Dua(JNIEnv* env, jobject self, jint a, jint n, jint x1, jint y1, jint x2, jint y2, jobject ev)
+          {
+              static bool siap = false, dicatat = false;
+              static jmethodID aksiM, indeksM, jumlahM, idM, xM, yM;
+              if(!dicatat) { dicatat = true; LOG("Game memakai jalur 2 jari, diperluas jadi 4"); }
+              if(!ev) return DuaOrig(env, self, a, n, x1, y1, x2, y2, ev);
+              if(!siap)
+              {
+                  jclass c = env->GetObjectClass(ev);
+                  aksiM = env->GetMethodID(c, "getActionMasked", "()I");
+                  indeksM = env->GetMethodID(c, "getActionIndex", "()I");
+                  jumlahM = env->GetMethodID(c, "getPointerCount", "()I");
+                  idM = env->GetMethodID(c, "getPointerId", "(I)I");
+                  xM = env->GetMethodID(c, "getX", "(I)F");
+                  yM = env->GetMethodID(c, "getY", "(I)F");
+                  env->DeleteLocalRef(c);
+                  siap = true;
+              }
+              int aksi = env->CallIntMethod(ev, aksiM), indeks = env->CallIntMethod(ev, indeksM);
+              int jumlah = env->CallIntMethod(ev, jumlahM);
+              for(int i = 0; i < jumlah; ++i)
+              {
+                  int id = env->CallIntMethod(ev, idM, i);
+                  if(id < 0 || id >= 4) continue;
+                  int jenis = GESER;
+                  if(aksi == 3) jenis = LEPAS;                                     // batal
+                  else if((aksi == 0 || aksi == 5) && i == indeks) jenis = TEKAN;  // DOWN / POINTER_DOWN
+                  else if((aksi == 1 || aksi == 6) && i == indeks) jenis = LEPAS;  // UP / POINTER_UP
+                  TouchEvent(jenis, id, (int)env->CallFloatMethod(ev, xM, i), (int)env->CallFloatMethod(ev, yM, i));
+              }
+              return 1;
+          }
+
+          // Pastikan alamat cocok dengan libGTASA 2.00 ini sebelum dicegat
+          static bool Cocok(uintptr_t addr)
+          {
+              static const uint8_t awal[4] = {0xF0, 0xB5, 0x03, 0xAF}; // push {r4-r7,lr}; add r7, sp, #0xC
+              return memcmp((const void*)addr, awal, 4) == 0;
+          }
+
+          ON_MOD_LOAD()
+          {
+              logger->SetTag("SGSMultiTouch4");
+              logFile = fopen((std::string(aml->GetAndroidDataPath()) + "/SGSmultitouch4.log").c_str(), "w");
+              uintptr_t base = aml->GetLib("libGTASA.so");
+              void* game = aml->GetLibHandle("libGTASA.so");
+              if(!base || !game) return;
+              TouchEvent = (void (*)(int, int, int, int))aml->GetSym(game, "_Z14AND_TouchEventiiii");
+              if(!TouchEvent || !Cocok(base + 0x27371C))
+              { LOG("Versi game tidak cocok, plugin tidak dipasang"); return; }
+              aml->Hook((void*)(base + 0x27371C + 1), (void*)Dua, (void**)&DuaOrig);
+              LOG("SGS MultiTouch4 dimuat");
+          }
+          CPP
+
+      - name: Compile 32-bit
+        run: |
+          cd aml
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
+          $CXX -shared -fPIC -O2 -std=c++17 -mfloat-abi=softfp -static-libstdc++ -I. \
+            plugin.cpp mod/logger.cpp -llog -ldl -o libSGSMultiTouch4.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SGSMultiTouch4
+          path: aml/libSGSMultiTouch4.so
